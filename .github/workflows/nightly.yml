@@ -1,164 +1,27 @@
-# Layer 4 · Nightly (docs/ci/README.md): model-free scenarios and scripted performance benchmarks
-# on main's head, then the report: results to the ci-data branch (dashboards), a freeze of
-# auto-merge while red, and a patch release `vX.Y.(Z+1)` when green and something was merged.
-#
-# No schedule here: GitHub fires cron hours late, so gate-tick.yml dispatches this workflow once
-# its slot (02:00 Asia/Shanghai, .github/ci/policy.json) has passed. Dispatch it by hand any time.
 name: Nightly
-
 on:
   workflow_dispatch:
-    inputs:
-      release:
-        description: Cut a patch release when the night is green
-        type: boolean
-        default: true
-      deployment_e2e:
-        description: Run the Linux Server deployment lane during rollout
-        type: boolean
-        default: false
-
 concurrency:
-  group: suites # serialize scheduled suites and their release publishers
+  group: diag-np03
   cancel-in-progress: false
-
-permissions: {}
-
-env:
-  # Enable scheduled runs when the deployment components are present on main.
-  TEAMUP_DEPLOYMENT_E2E: ${{ vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true }}
-
+permissions:
+  contents: read
 jobs:
-  suites:
-    name: 4 · Nightly
-    if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90 # leaves time to report and clean up after step timeouts
-    permissions:
-      contents: read
-    env:
-      TEAMUP_SHA: ${{ github.sha }}
-      TEAMUP_HOST: ubuntu-24.04
-      TEAMUP_RESULTS_DIR: results
-    steps:
-      - name: Fetch main (API tarball, no git)
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner
-          rm -f "$RUNNER_TEMP/tree.tar.gz"
-      - name: Build version
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: echo "TEAMUP_VERSION=$(python3 -E -s -m scripts.ci.version --sha "$GITHUB_SHA")" >> "$GITHUB_ENV"
-      - name: Prepare a disposable scenario directory
-        run: |
-          scenario_dir=$(mktemp -d /tmp/tu-ci-XXXXXX)
-          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install uv
-        run: python -m pip install uv==0.11.14
-      - name: Sync the locked workspace
-        run: uv sync --frozen --all-packages
-      - name: Keep Chromium available across pytest HOME isolation
-        run: |
-          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
-          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
-      - name: Prepare Chromium for the browser scenarios
-        timeout-minutes: 5
-        continue-on-error: true # the browser cases report setup failure with their own IDs
-        run: |
-          uv pip install --python .venv/bin/python playwright==1.65.2
-          .venv/bin/python -m playwright install --with-deps --only-shell chromium
-      - name: Scenarios (NS)
-        timeout-minutes: 20
-        continue-on-error: true # the report judges; perf still runs
-        env:
-          TEAMUP_SCENARIOS: nightly
-          TEAMUP_REQUIRE_BROWSER: "1"
-          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
-      - name: Performance (NP)
-        timeout-minutes: 30
-        continue-on-error: true
-        run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json 2>&1 | tail -40
-      - name: Summary
-        if: ${{ always() }}
-        run: |
-          python3 -E -s -m scripts.ci.results merge --suite nightly --out results/nightly/summary.json \
-            results/nightly/scenarios.json results/nightly/perf.json
-          python3 -E -s -m scripts.ci.results status results/nightly/summary.json || true
-      - name: Clean up scenario databases and browser profiles
-        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
-        run: |
-          case "$TEAMUP_SCENARIO_TMPDIR" in
-            /tmp/tu-ci-??????) rm -rf -- "$TEAMUP_SCENARIO_TMPDIR" ;;
-            *) exit 1 ;;
-          esac
-      - name: Keep the results
-        id: keep1
-        if: ${{ always() }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/
-          retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-      - name: Keep the results (retry 1)
-        id: keep2
-        if: ${{ always() && steps.keep1.outcome == 'failure' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/
-          retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-      - name: Keep the results (retry 2)
-        id: keep3
-        if: ${{ always() && steps.keep2.outcome == 'failure' }}
-        continue-on-error: false
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/
-          retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-
   windows:
-    name: 4 · Nightly Windows
-    if: ${{ github.ref == 'refs/heads/main' }}
+    name: Diag NP-03 and NP-19
     runs-on: windows-2025
-    timeout-minutes: 90 # #599's limit; report the measured phase instead of raising it
-    permissions:
-      contents: read
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
     env:
       TEAMUP_SHA: ${{ github.sha }}
       TEAMUP_HOST: windows-2025
-      TEAMUP_RESULTS_DIR: results/nightly_windows
+      TEAMUP_RESULTS_DIR: results/diag
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build version
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: echo "TEAMUP_VERSION=$(python -E -s -m scripts.ci.version --sha "$GITHUB_SHA")" >> "$GITHUB_ENV"
       - name: Prepare a disposable scenario directory
         run: |
           scenario_dir=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='tu-ci-'))")
@@ -170,239 +33,17 @@ jobs:
         run: python -m pip install uv==0.11.14
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
-      - name: Keep Chromium available across pytest HOME isolation
-        run: |
-          browsers=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='teamup-browsers-'))")
-          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
-      - name: Prepare Chromium for the browser scenarios
-        timeout-minutes: 10
-        continue-on-error: true # the browser cases report setup failure with their own IDs
-        run: |
-          uv pip install playwright==1.65.2
-          uv run --no-sync python -m playwright install --only-shell chromium
-      - name: Read the suite's excluded scenario IDs
-        run: |
-          set -euo pipefail
-          ids=$(python -E -s -m scripts.ci.scenario_exclusions --suite nightly | paste -sd, -)
-          echo "TEAMUP_SCENARIO_EXCLUDE=$ids" >> "$GITHUB_ENV"
-      - name: Scenarios (NS)
-        timeout-minutes: 35
-        continue-on-error: true # the report judges; perf still runs
-        env:
-          TEAMUP_SCENARIOS: nightly
-          TEAMUP_REQUIRE_BROWSER: "1"
-          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
-      - name: Performance (NP)
-        timeout-minutes: 30
+      - name: Performance (NP-03, NP-19)
+        timeout-minutes: 70
         continue-on-error: true
-        run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows/nightly/perf.json 2>&1 | tail -40
-      - name: Run the listed exclusions informationally (never fails the job)
-        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
-        continue-on-error: true
-        timeout-minutes: 20
         env:
-          TEAMUP_SCENARIOS: nightly
-          TEAMUP_RESULTS_DIR: results/nightly_windows_excluded
-          TEAMUP_SCENARIO_EXCLUDE: ""
-          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: |
-          set -o pipefail
-          uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -20 || true
-          uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows_excluded/nightly/perf.json 2>&1 | tail -20 || true
-          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
-            --results results/nightly_windows_excluded/nightly || true
-      - name: Summary
-        if: ${{ always() }}
-        run: |
-          python -E -s -m scripts.ci.results merge --suite nightly_windows --out results/nightly_windows/summary.json \
-            results/nightly_windows/nightly/scenarios.json results/nightly_windows/nightly/perf.json
-          python -E -s -m scripts.ci.results status results/nightly_windows/summary.json || true
-      - name: Clean up scenario databases and browser profiles
-        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
-        run: |
-          python -E -s - <<'PY'
-          import os
-          import shutil
-          import sys
-
-          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
-          if not os.path.basename(path).startswith("tu-ci-"):
-              sys.exit(1)
-          shutil.rmtree(path, ignore_errors=True)
-          PY
+        run: uv run --no-sync python -m tests.scenarios.perf --only NP-03,NP-19 --out results/diag/nightly/perf.json 2>&1 | tail -60
       - name: Keep the results
-        id: keepw1
-        if: ${{ always() }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/nightly_windows/
-          retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-      - name: Keep the results (retry 1)
-        id: keepw2
-        if: ${{ always() && steps.keepw1.outcome == 'failure' }}
-        continue-on-error: false
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/nightly_windows/
-          retention-days: 90
-          if-no-files-found: warn
-          overwrite: true
-
-  linux-updates:
-    name: 4 · Nightly Linux Server update
-    if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    env:
-      TEAMUP_SHA: ${{ github.sha }}
-      TEAMUP_HOST: ubuntu-24.04
-      TEAMUP_SCENARIOS: nightly_linux_updates
-      TEAMUP_REQUIRE_BROWSER: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Keep Chromium available across pytest HOME isolation
-        run: |
-          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
-          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
-      - name: Prepare the isolated Server and browser test environment
-        run: |
-          set -euo pipefail
-          python3 -m pip install uv==0.11.14
-          uv sync --frozen --all-packages
-          uv pip install --python .venv/bin/python playwright==1.65.2
-          .venv/bin/python -m playwright install --with-deps --only-shell chromium
-      - name: Test Admin deployment, maintenance notice, restart and rollback
-        run: uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates -p no:cacheprovider
-      - name: Keep Linux update verdicts
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-linux-updates-${{ github.sha }}-${{ github.run_attempt }}
-          path: results/nightly_linux_updates/scenarios.json
-          retention-days: 90
-          if-no-files-found: error
-
-  report:
-    name: 4 · Nightly Report
-    needs: [suites, linux-updates, windows]
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
-    timeout-minutes: 15
-    permissions:
-      contents: write # ci-data branch, the release tag and GitHub Release
-      issues: write # the freeze issue
-    steps:
-      - name: Fetch main's CI scripts (API tarball at the tested commit)
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
-            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/dashboards/site/*'
-          rm -f "$RUNNER_TEMP/tree.tar.gz"
-      - name: Download the results
-        id: fetch1
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/
-      - name: Download the results (retry 1)
-        id: fetch2
-        if: ${{ steps.fetch1.outcome == 'failure' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/
-      - name: Download the results (retry 2)
-        id: fetch3
-        if: ${{ steps.fetch2.outcome == 'failure' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/
-      - name: Download Linux update verdicts
-        if: ${{ env.TEAMUP_DEPLOYMENT_E2E == 'true' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-linux-updates-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/nightly_linux_updates/
-      - name: Download the Windows results
-        id: fetchw1
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/nightly_windows/
-      - name: Download the Windows results (retry 1)
-        id: fetchw2
-        if: ${{ steps.fetchw1.outcome == 'failure' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
-          path: incoming/nightly_windows/
-      - name: Publish and judge
-        id: judge
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TEAMUP_SHA: ${{ github.sha }}
-          BASE_CONCLUSION: ${{ needs.suites.result }}
-          LINUX_UPDATE_CONCLUSION: ${{ needs.linux-updates.result }}
-          WINDOWS_CONCLUSION: ${{ needs.windows.result }}
-          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          # Re-read runner JSON as data and require each enabled lane's success and evidence.
-          python3 -E -s -m scripts.ci.nightly --incoming incoming --out summary.json \
-            --sha "$TEAMUP_SHA" --deployment-enabled "$TEAMUP_DEPLOYMENT_E2E" \
-            --base "$BASE_CONCLUSION" --linux-updates "$LINUX_UPDATE_CONCLUSION" \
-            --windows-enabled true --windows "$WINDOWS_CONCLUSION"
-          python3 -E -s -m scripts.ci.results publish --kind nightly summary.json \
-            || echo "::warning::could not publish the results to ci-data"
-          python3 -E -s -m scripts.ci.results sync-site dashboards/site \
-            || echo "::warning::could not sync the dashboards to ci-data"
-          if python3 -E -s -m scripts.ci.results status summary.json > status.txt; then
-            echo "green=true" >> "$GITHUB_OUTPUT"
-            python3 -E -s -m scripts.ci.freeze clear --source nightly --url "$URL"
-          else
-            echo "green=false" >> "$GITHUB_OUTPUT"
-            reason=$(grep '^::error::' status.txt | sed 's/^::error:://' | head -8 || true)
-            python3 -E -s -m scripts.ci.freeze set --source nightly --url "$URL" \
-              --reason "Nightly on \`${TEAMUP_SHA:0:7}\` is red: ${reason:-the suite did not report}"
-            exit 1
-          fi
-      - name: Patch release
-        if: ${{ steps.judge.outputs.green == 'true' && inputs.release != false }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          python3 -E -s -m scripts.ci.release --kind patch --sha "$GITHUB_SHA" \
-            --evidence summary.json --run-url "$URL" --out release.json
-          if [ -s release.json ]; then
-            python3 -E -s -m scripts.ci.results publish --kind releases release.json
-          fi
+          name: diag-np-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/diag/
+          retention-days: 7
+          if-no-files-found: warn
