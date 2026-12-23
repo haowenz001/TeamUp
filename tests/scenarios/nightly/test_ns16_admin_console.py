@@ -293,6 +293,10 @@ def test_browser_admin_signs_in_and_manages_account(admin_workspace):
         page,
         expect,
     ):
+        seen = []
+        page.on("console", lambda m: print(f"DIAG console {m.type}: {m.text}", flush=True))
+        page.on("requestfailed", lambda r: print(f"DIAG requestfailed {r.url} {r.failure}", flush=True))
+        page.on("response", lambda r: seen.append(r) if "/v1/" in r.url else None)
         page.goto(server.url + "/console/", wait_until="domcontentloaded")
         accounts = page.get_by_role("button", name="Accounts", exact=True)
         expect(accounts).to_be_hidden()
@@ -300,6 +304,25 @@ def test_browser_admin_signs_in_and_manages_account(admin_workspace):
         login.get_by_label("Username", exact=True).fill("operator")
         login.get_by_label("Password", exact=True).fill(password)
         login.get_by_role("button", name="Sign in", exact=True).click()
+        page.wait_for_timeout(4000)
+        for response in seen:
+            try:
+                body = response.text()[:300]
+            except Exception as error:  # noqa: BLE001 - diagnostics only
+                body = f"(unavailable: {error})"
+            print(f"DIAG {response.status} {response.url} :: {body}", flush=True)
+        print("DIAG loginStatus:", page.locator("#loginStatus").inner_text(), flush=True)
+        print(
+            "DIAG state:",
+            page.evaluate(
+                "() => { const b = document.getElementById('accountsViewButton');"
+                " return {button: b ? {hidden: b.hidden, html: b.outerHTML} : null,"
+                " loginViewHidden: document.getElementById('loginView')?.hidden,"
+                " consoleViewsHidden: document.getElementById('consoleViews')?.hidden,"
+                " sessionActionsHidden: document.getElementById('sessionActions')?.hidden}; }"
+            ),
+            flush=True,
+        )
         accounts.click()
         expect(page.locator("#accountsRows")).to_contain_text("operator")
         expect(page.get_by_role("button", name="Disable for operator")).to_have_count(0)
